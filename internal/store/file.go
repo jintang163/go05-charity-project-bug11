@@ -87,8 +87,24 @@ func (fs *FileStore) writeAtomic(snap Snapshot) error {
 	return nil
 }
 
+// Flush serializes a final on-disk write against concurrent writes. The lock
+// order here MUST match the write path (e.g. CreateUser): memory state lock
+// (m.mu) first, then the persistence lock (saveMu). The write path acquires
+// m.mu.Lock and, while still holding it, calls save() which acquires saveMu —
+// i.e. m.mu -> saveMu. Flush previously did the opposite (saveMu -> m.mu via
+// Snapshot), so when a graceful-shutdown Flush interleaved with an in-flight
+// write, each goroutine held one lock and waited for the other: the write could
+// not return and the process could not exit before the shutdown timeout. By
+// taking m.mu (a read lock is sufficient for a consistent snapshot) before
+// saveMu, Flush follows the same order and can never deadlock with a writer.
+// The snapshot is a deep copy of slice values, so it stays stable after m.mu is
+// released and the file I/O runs under saveMu alone (not blocking readers).
 func (fs *FileStore) Flush() error {
+	fs.mem.mu.RLock()
+	snap := fs.mem.snapshotNoLock()
+	fs.mem.mu.RUnlock()
+
 	fs.saveMu.Lock()
 	defer fs.saveMu.Unlock()
-	return fs.writeAtomic(fs.mem.Snapshot())
+	return fs.writeAtomic(snap)
 }
